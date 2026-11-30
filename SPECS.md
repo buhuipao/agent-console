@@ -230,8 +230,9 @@ dashboard.
 ### 7.1 Codex
 
 Scan `$CODEX_HOME/sessions`, or `~/.codex/sessions` when `CODEX_HOME` is unset,
-for `rollout-*.jsonl` files. Sort by modification time descending and inspect at
-most the newest 60 files. Reuse parsed results while file metadata is unchanged.
+for `rollout-*.jsonl` files. Sort by modification time descending and read
+transcripts until 50 sessions are found; an ignored transcript does not count
+toward the 50. Reuse parsed results while file metadata is unchanged.
 
 Read the first `session_meta.payload` for the transcript's own `id`; fork
 transcripts may contain a later copy of the parent's metadata. Read `cwd` from
@@ -298,11 +299,11 @@ that process arrives after the match. Each one is a few bytes.
 Scan `~/.claude/projects` recursively for top-level UUID `.jsonl` transcript
 files. Ignore transcripts below `subagents/`, `agent-*` files, and transcripts
 whose records have `isSidechain = true`; exclude them from Sessions, status
-tracking, and summary generation. Sort by modification time descending and
-inspect at most the newest 60 files. Reuse parsed results while file metadata is
-unchanged.
+tracking, and summary generation. Sort by modification time descending and read
+transcripts until 50 sessions are found; an ignored transcript does not count
+toward the 50. Reuse parsed results while file metadata is unchanged.
 
-Ignore claude-mem's internal observer sessions whose cwd is
+Ignore claude-mem's internal observer sessions, whose first recorded cwd is
 `~/.claude-mem/observer-sessions` or a folder inside it; they summarize another
 primary session and are not user workspaces.
 
@@ -333,8 +334,9 @@ Run it with process cwd set to the selected cwd.
 Scan `$PI_CODING_AGENT_DIR/sessions`, or `~/.pi/agent/sessions` when the variable
 is unset, for `<ISO stamp>_<uuid>.jsonl` transcripts. The stamp is what tells a pi
 transcript apart from a Claude one, whose stem is the bare uuid. Sort by
-modification time descending and inspect at most the newest 60 files. Reuse parsed
-results while file metadata is unchanged.
+modification time descending and read transcripts until 50 sessions are found; an
+ignored transcript does not count toward the 50. Reuse parsed results while file
+metadata is unchanged.
 
 Read the session id and `cwd` from the first `session` header line and the display
 name from the newest `session_info` entry. pi stores a conversation tree, and

@@ -14,7 +14,6 @@ use crate::{
     providers::{self, ProviderAdapter},
 };
 
-const MAX_PROVIDER_FILES: usize = 60;
 const MAX_VISIBLE_SESSIONS: usize = 50;
 const HEAD_BYTES: usize = 64 * 1024;
 const TAIL_BYTES: usize = 128 * 1024;
@@ -94,8 +93,7 @@ pub fn discover_cached(paths: &DiscoveryPaths, cache: &mut DiscoveryCache) -> Ve
     for adapter in providers::enabled() {
         let root = paths.root(adapter.kind);
         let files = provider_files(root, adapter.accepts);
-        seen.extend(files.iter().cloned());
-        let mut parsed = parse_cached_files(files, adapter, cache);
+        let mut parsed = parse_cached_files(files, adapter, cache, &mut seen);
         if let Some(enrich) = adapter.enrich {
             enrich(root, &mut parsed, cache);
         }
@@ -242,25 +240,30 @@ fn discover_codex(root: &Path) -> Vec<Session> {
     provider_files(root, adapter.accepts)
         .into_iter()
         .filter_map(|path| (adapter.parse)(&path, None).ok().flatten())
+        .take(MAX_VISIBLE_SESSIONS)
         .collect()
 }
 
+/// The provider's transcripts, newest first.
 fn provider_files(root: &Path, accept: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     collect_files(root, &accept, &mut files);
     files.sort_by_key(|path| std::cmp::Reverse(file_modified(path)));
-    files.truncate(MAX_PROVIDER_FILES);
     files
 }
 
+/// The newest sessions among `files`, which are newest first. A transcript that is not
+/// listed does not count toward the limit; `seen` records every file that was inspected.
 fn parse_cached_files(
     files: Vec<PathBuf>,
     adapter: &ProviderAdapter,
     cache: &mut DiscoveryCache,
+    seen: &mut HashSet<PathBuf>,
 ) -> Vec<Session> {
     files
         .into_iter()
         .filter_map(|path| {
+            seen.insert(path.clone());
             let fingerprint = transcript_fingerprint(&path)?;
             if let Some((cached_fingerprint, session)) = cache.entries.get(&path)
                 && cached_fingerprint == &fingerprint
@@ -281,6 +284,7 @@ fn parse_cached_files(
             cache.entries.insert(path, (fingerprint, parsed.clone()));
             parsed
         })
+        .take(MAX_VISIBLE_SESSIONS)
         .collect()
 }
 
@@ -517,10 +521,6 @@ pub(crate) fn parse_claude_with_cached_prompt(
     path: &Path,
     cached_prompt: Option<(&str, &str)>,
 ) -> io::Result<Option<Session>> {
-    let (scanned_first_prompt, is_sidechain) = scan_claude_identity(path)?;
-    if is_sidechain {
-        return Ok(None);
-    }
     let (lines, fingerprint, modified_at) = bounded_jsonl(path)?;
     let mut id = path
         .file_stem()
@@ -547,7 +547,13 @@ pub(crate) fn parse_claude_with_cached_prompt(
             continue;
         };
         id = raw_string_field(&value, "sessionId").or(id);
-        cwd = raw_string_field(&value, "cwd").map(PathBuf::from).or(cwd);
+        let record_cwd = raw_string_field(&value, "cwd").map(PathBuf::from);
+        // claude-mem starts an observer in its folder, so the first cwd tells; the rest of
+        // the transcript is not parsed.
+        if cwd.is_none() && record_cwd.as_deref().is_some_and(is_claude_mem_observer) {
+            return Ok(None);
+        }
+        cwd = record_cwd.or(cwd);
         branch = raw_string_field(&value, "gitBranch").or(branch);
         let record_type = value.get("type").and_then(Value::as_str).unwrap_or("");
 
@@ -614,7 +620,9 @@ pub(crate) fn parse_claude_with_cached_prompt(
     let (Some(id), Some(cwd)) = (id, cwd) else {
         return Ok(None);
     };
-    if is_claude_mem_observer(&cwd) {
+    // The whole transcript is read only for one that passed the cheaper checks above.
+    let (scanned_first_prompt, is_sidechain) = scan_claude_identity(path)?;
+    if is_sidechain {
         return Ok(None);
     }
     if let Some((_, prompt)) =
@@ -2385,6 +2393,47 @@ mod tests {
             .find(|session| session.provider_session_id == claude_id)
             .unwrap();
         assert_eq!(session.summary.task, "Check the keybinding conflicts");
+    }
+
+    #[test]
+    fn transcripts_that_are_not_listed_do_not_crowd_out_older_sessions() {
+        let root = tempdir().unwrap();
+        let project = root.path().join("claude/project");
+        fs::create_dir_all(&project).unwrap();
+        let write_transcript = |cwd: &Path| {
+            let id = Uuid::new_v4().to_string();
+            let mut file = fs::File::create(project.join(format!("{id}.jsonl"))).unwrap();
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": id,
+                    "cwd": cwd,
+                    "message": {"role": "user", "content": "do the work"}
+                })
+            )
+            .unwrap();
+            file
+        };
+        let workspace = root.path().join("workspace");
+        write_transcript(&workspace)
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let observer_cwd = root.path().join(".claude-mem/observer-sessions/-6544");
+        // More than the 60 newest files that discovery used to stop at.
+        for _ in 0..61 {
+            write_transcript(&observer_cwd);
+        }
+
+        let sessions = discover(&DiscoveryPaths {
+            codex_sessions: root.path().join("codex"),
+            claude_projects: root.path().join("claude"),
+            pi_sessions: PathBuf::new(),
+        });
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].cwd, workspace);
     }
 
     #[test]

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Hidden transcripts, such as claude-mem's observer sessions and Codex app
+  imports, no longer take the place of an agent's real sessions. The console
+  looked only at each agent's newest 60 transcript files, hidden ones included,
+  so many hidden files left real sessions out. The list still holds the 50 most
+  recent sessions across all agents. With many large transcripts the console
+  can take longer to start.
+
 ## [0.3.8] - 2026-11-30
 
 ### Fixed
