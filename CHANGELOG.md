@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-11-30
+
 ### Fixed
 
 - claude-mem's background observer sessions are hidden again. Newer claude-mem
