@@ -303,8 +303,8 @@ inspect at most the newest 60 files. Reuse parsed results while file metadata is
 unchanged.
 
 Ignore claude-mem's internal observer sessions whose cwd is
-`~/.claude-mem/observer-sessions`; they summarize another primary session and
-are not user workspaces.
+`~/.claude-mem/observer-sessions` or a folder inside it; they summarize another
+primary session and are not user workspaces.
 
 Stream complete records to reject any sidechain marker and recover the first
 real user prompt. Read `sessionId`, `cwd`, `gitBranch`, provider/AI/custom

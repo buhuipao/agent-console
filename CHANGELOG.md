@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- claude-mem's background observer sessions are hidden again. Newer claude-mem
+  versions run each one in its own folder inside
+  `~/.claude-mem/observer-sessions`, so each folder appeared as a separate
+  workspace.
+
 ## [0.3.7] - 2026-11-20
 
 ### Changed

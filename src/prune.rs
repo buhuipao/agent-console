@@ -408,9 +408,11 @@ fn plan(
             };
             if belongs && name.ends_with(&suffix) && (providers::adapter(provider).accepts)(path) {
                 let transcript_id = match provider {
-                    // Discovery now hides Codex app imports that were listed, and could be
-                    // archived, before; the transcript still says which session it is.
+                    // Discovery now hides Codex app imports and claude-mem observers that
+                    // were listed, and could be archived, before; the transcript still says
+                    // which session it is.
                     AgentKind::Codex => discovery::codex_transcript_id(path)?,
+                    AgentKind::Claude => discovery::claude_transcript_id(path)?,
                     _ => (providers::adapter(provider).parse)(path, None)?
                         .map(|session| session.provider_session_id),
                 };
@@ -1102,6 +1104,41 @@ mod tests {
             candidates
                 .iter()
                 .any(|candidate| candidate.key == format!("codex:{CODEX}"))
+        );
+    }
+
+    /// claude-mem observers in per-session folders were listed, and could be archived,
+    /// before discovery hid them.
+    #[test]
+    fn an_archived_claude_mem_observer_can_still_be_pruned() {
+        let (temp, root, paths, now) = fixture(CODEX);
+        let transcript = paths
+            .claude_projects
+            .join(format!("project/{CLAUDE}.jsonl"));
+        write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type":"user",
+                    "sessionId":CLAUDE,
+                    "cwd":temp.path().join(".claude-mem/observer-sessions/-6544"),
+                    "message":{"role":"user","content":"Old task"}
+                })
+            )
+            .as_bytes(),
+        );
+        fs::File::open(&transcript)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now - 8 * DAY))
+            .unwrap();
+
+        let candidates = plan(&root, &paths, Some(7), now).unwrap();
+
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.key == format!("claude:{CLAUDE}"))
         );
     }
 

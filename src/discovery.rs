@@ -971,6 +971,24 @@ pub(crate) fn codex_transcript_id(path: &Path) -> io::Result<Option<String>> {
     })
 }
 
+/// The session id of a Claude transcript, read the way discovery reads it, whether or not
+/// discovery lists the transcript.
+pub(crate) fn claude_transcript_id(path: &Path) -> io::Result<Option<String>> {
+    let (lines, _, _) = bounded_jsonl(path)?;
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .map(str::to_owned);
+    Ok(lines
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let value = serde_json::from_str::<Value>(line).ok()?;
+            raw_string_field(&value, "sessionId")
+        })
+        .or(stem))
+}
+
 fn scan_claude_identity(path: &Path) -> io::Result<(Option<String>, bool)> {
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -1278,13 +1296,11 @@ fn directory_name(path: &Path) -> String {
         .to_owned()
 }
 
+/// claude-mem runs an observer in `.claude-mem/observer-sessions` or in a
+/// per-session folder inside it.
 fn is_claude_mem_observer(cwd: &Path) -> bool {
-    cwd.file_name().and_then(|name| name.to_str()) == Some("observer-sessions")
-        && cwd
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            == Some(".claude-mem")
+    cwd.ancestors()
+        .any(|dir| dir.ends_with(".claude-mem/observer-sessions"))
 }
 
 #[cfg(test)]
@@ -2378,21 +2394,23 @@ mod tests {
         let claude = root.path().join("claude/project");
         fs::create_dir_all(&codex).unwrap();
         fs::create_dir_all(&claude).unwrap();
-        let observer_cwd = root.path().join(".claude-mem/observer-sessions");
-        fs::create_dir_all(&observer_cwd).unwrap();
-        let claude_id = Uuid::new_v4().to_string();
-        let mut file = fs::File::create(claude.join(format!("{claude_id}.jsonl"))).unwrap();
-        writeln!(
-            file,
-            "{}",
-            serde_json::json!({
-                "type": "user",
-                "sessionId": claude_id,
-                "cwd": observer_cwd,
-                "message": {"role": "user", "content": "monitor another session"}
-            })
-        )
-        .unwrap();
+        let observer_root = root.path().join(".claude-mem/observer-sessions");
+        for observer_cwd in [observer_root.clone(), observer_root.join("-6544")] {
+            fs::create_dir_all(&observer_cwd).unwrap();
+            let claude_id = Uuid::new_v4().to_string();
+            let mut file = fs::File::create(claude.join(format!("{claude_id}.jsonl"))).unwrap();
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": claude_id,
+                    "cwd": observer_cwd,
+                    "message": {"role": "user", "content": "monitor another session"}
+                })
+            )
+            .unwrap();
+        }
 
         let sessions = discover(&DiscoveryPaths {
             codex_sessions: codex,
