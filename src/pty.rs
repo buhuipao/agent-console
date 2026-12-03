@@ -20,13 +20,13 @@ use std::os::unix::{
     process::CommandExt,
 };
 
-use crossterm::SynchronizedUpdate;
 #[cfg(not(unix))]
 use crossterm::event;
 #[cfg(any(not(unix), test))]
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use crossterm::{SynchronizedUpdate, event::KeyCode};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -36,6 +36,7 @@ use crate::{
     clipboard,
     config::{AgentConsoleConfig, format_key_label},
     diagnostics, events,
+    line_editor::LineEditor,
     model::{AgentKind, Session},
     store::{ensure_private_dir, make_private_file},
 };
@@ -3695,7 +3696,7 @@ pub struct WorkspaceChrome {
 }
 
 struct WorkspaceSearch {
-    value: String,
+    prompt: WorkspacePrompt,
     original_query: String,
     original_selected_session_key: Option<String>,
 }
@@ -3705,7 +3706,7 @@ struct WorkspaceSearch {
 /// The key is captured when the prompt opens rather than read again when it commits: typing
 /// does not move the selection, but a refresh between the two could.
 struct WorkspaceRename {
-    value: String,
+    prompt: WorkspacePrompt,
     session_key: String,
 }
 
@@ -3716,46 +3717,66 @@ enum WorkspacePromptInput {
     Cancel,
 }
 
-/// One line of typing, shared by the search and rename prompts: they differ in what they do
-/// with the value, not in how a line is edited.
-fn apply_prompt_input(value: &mut String, input: &[u8]) -> (WorkspacePromptInput, bool) {
-    let mut text = Vec::new();
-    let mut changed = false;
-    let flush_text = |text: &mut Vec<u8>, value: &mut String| {
-        let appended = std::str::from_utf8(text)
-            .ok()
-            .map(|text| {
-                text.chars()
-                    .filter(|character| !character.is_control())
-                    .collect::<String>()
-            })
-            .filter(|text| !text.is_empty());
-        text.clear();
-        if let Some(appended) = appended {
-            value.push_str(&appended);
-            true
-        } else {
-            false
-        }
-    };
+struct WorkspacePrompt {
+    editor: LineEditor,
+    // Both UTF-8 characters and terminal key sequences can span reads.
+    pending: Vec<u8>,
+}
 
-    for byte in input {
-        match *byte {
-            0x1b => return (WorkspacePromptInput::Cancel, changed),
-            b'\r' | b'\n' => {
-                changed |= flush_text(&mut text, value);
-                return (WorkspacePromptInput::Commit, changed);
-            }
-            0x08 | 0x7f => {
-                changed |= flush_text(&mut text, value);
-                changed |= value.pop().is_some();
-            }
-            byte if byte.is_ascii_control() => {}
-            byte => text.push(byte),
+impl WorkspacePrompt {
+    fn new(value: String) -> Self {
+        Self {
+            editor: value.into(),
+            pending: Vec::new(),
         }
     }
-    changed |= flush_text(&mut text, value);
-    (WorkspacePromptInput::Editing, changed)
+
+    fn input(&mut self, bytes: &[u8]) -> (WorkspacePromptInput, bool) {
+        const KEYS: &[(&[u8], KeyCode)] = &[
+            (b"\x1b[D", KeyCode::Left),
+            (b"\x1bOD", KeyCode::Left),
+            (b"\x1b[C", KeyCode::Right),
+            (b"\x1bOC", KeyCode::Right),
+            (b"\x1b[H", KeyCode::Home),
+            (b"\x1bOH", KeyCode::Home),
+            (b"\x1b[F", KeyCode::End),
+            (b"\x1bOF", KeyCode::End),
+            (b"\x1b[3~", KeyCode::Delete),
+        ];
+        if bytes.is_empty() && self.pending == b"\x1b" {
+            return (WorkspacePromptInput::Cancel, false);
+        }
+        let mut changed = false;
+        for &byte in bytes {
+            self.pending.push(byte);
+            let key = match self.pending.as_slice() {
+                [b'\r' | b'\n'] => return (WorkspacePromptInput::Commit, changed),
+                [0x08 | 0x7f] => KeyCode::Backspace,
+                [0x1b, ..] => {
+                    if let Some((_, key)) = KEYS.iter().find(|(seq, _)| *seq == self.pending) {
+                        *key
+                    } else if KEYS.iter().any(|(seq, _)| seq.starts_with(&self.pending)) {
+                        continue;
+                    } else {
+                        return (WorkspacePromptInput::Cancel, changed);
+                    }
+                }
+                text => match std::str::from_utf8(text) {
+                    Ok(text) => KeyCode::Char(text.chars().next().unwrap()),
+                    Err(error) if error.error_len().is_none() => continue,
+                    Err(_) => {
+                        self.pending.clear();
+                        continue;
+                    }
+                },
+            };
+            self.pending.clear();
+            if !matches!(key, KeyCode::Char(ch) if ch.is_control()) {
+                changed |= self.editor.edit(key);
+            }
+        }
+        (WorkspacePromptInput::Editing, changed)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3779,8 +3800,8 @@ struct WorkspaceLayout {
 #[derive(Clone, Copy)]
 struct WorkspaceRenderState<'a> {
     focus: WorkspaceFocus,
-    search: Option<&'a str>,
-    rename: Option<&'a str>,
+    search: Option<&'a LineEditor>,
+    rename: Option<&'a LineEditor>,
     help: bool,
 }
 
@@ -5334,6 +5355,18 @@ impl SessionTerminals {
         outcome: &mut WorkspaceInputOutcome,
     ) -> io::Result<Option<WorkspaceExit>> {
         let input = match input {
+            PolledTerminalInput::Pending
+                if state
+                    .rename
+                    .as_ref()
+                    .is_some_and(|r| r.prompt.pending == b"\x1b")
+                    || state
+                        .search
+                        .as_ref()
+                        .is_some_and(|s| s.prompt.pending == b"\x1b") =>
+            {
+                Vec::new()
+            }
             PolledTerminalInput::Pending => {
                 if let Some(bytes) = state.input_router.flush() {
                     self.write_focused(state.focus, &bytes)?;
@@ -5353,7 +5386,7 @@ impl SessionTerminals {
             return Ok(None);
         }
         if let Some(active_rename) = state.rename.as_mut() {
-            let (rename_input, _) = apply_prompt_input(&mut active_rename.value, &input);
+            let (rename_input, _) = active_rename.prompt.input(&input);
             match rename_input {
                 WorkspacePromptInput::Cancel => {
                     state.rename = None;
@@ -5362,7 +5395,7 @@ impl SessionTerminals {
                     let rename = state.rename.take().expect("the prompt was just borrowed");
                     outcome.rename = Some(WorkspaceRenameUpdate {
                         session_key: rename.session_key,
-                        alias: rename.value.trim().to_owned(),
+                        alias: rename.prompt.editor.value().trim().to_owned(),
                     });
                     state.exit = WorkspaceExit::RefreshSessions;
                     state.last_signature.clear();
@@ -5374,7 +5407,7 @@ impl SessionTerminals {
             return Ok(None);
         }
         if let Some(active_search) = state.search.as_mut() {
-            let (search_input, changed) = apply_prompt_input(&mut active_search.value, &input);
+            let (search_input, changed) = active_search.prompt.input(&input);
             match search_input {
                 WorkspacePromptInput::Cancel => {
                     outcome.search = Some(WorkspaceSearchUpdate::Cancel {
@@ -5386,14 +5419,16 @@ impl SessionTerminals {
                 }
                 WorkspacePromptInput::Commit => {
                     if changed {
-                        outcome.search =
-                            Some(WorkspaceSearchUpdate::Preview(active_search.value.clone()));
+                        outcome.search = Some(WorkspaceSearchUpdate::Preview(
+                            active_search.prompt.editor.value().to_owned(),
+                        ));
                     }
                     state.search = None;
                 }
                 WorkspacePromptInput::Editing if changed => {
-                    outcome.search =
-                        Some(WorkspaceSearchUpdate::Preview(active_search.value.clone()));
+                    outcome.search = Some(WorkspaceSearchUpdate::Preview(
+                        active_search.prompt.editor.value().to_owned(),
+                    ));
                 }
                 WorkspacePromptInput::Editing => {}
             }
@@ -5438,14 +5473,10 @@ impl SessionTerminals {
                             }
                             Some(SessionListInput::Rename) => {
                                 if let Some(session_key) = state.chrome.selected_session_key.clone()
-                                    && state.chrome.selected_session_title.is_some()
+                                    && let Some(title) = state.chrome.selected_session_title.clone()
                                 {
                                     state.rename = Some(WorkspaceRename {
-                                        value: state
-                                            .chrome
-                                            .selected_session_title
-                                            .clone()
-                                            .unwrap_or_default(),
+                                        prompt: WorkspacePrompt::new(title),
                                         session_key,
                                     });
                                     state.last_signature.clear();
@@ -5491,7 +5522,7 @@ impl SessionTerminals {
                 }
                 WorkspaceCommand::Search => {
                     state.search = Some(WorkspaceSearch {
-                        value: state.chrome.search_query.clone(),
+                        prompt: WorkspacePrompt::new(state.chrome.search_query.clone()),
                         original_query: state.chrome.search_query.clone(),
                         original_selected_session_key: state.chrome.selected_session_key.clone(),
                     });
@@ -5775,14 +5806,8 @@ impl SessionTerminals {
                 &state.layout,
                 WorkspaceRenderState {
                     focus: state.focus,
-                    search: state
-                        .search
-                        .as_ref()
-                        .map(|search: &WorkspaceSearch| search.value.as_str()),
-                    rename: state
-                        .rename
-                        .as_ref()
-                        .map(|rename: &WorkspaceRename| rename.value.as_str()),
+                    search: state.search.as_ref().map(|search| &search.prompt.editor),
+                    rename: state.rename.as_ref().map(|rename| &rename.prompt.editor),
                     help: state.help_open,
                 },
                 &state.render_bindings,
@@ -6160,17 +6185,31 @@ fn render_workspace_frame(
             " WORKSPACE HELP ".to_owned(),
             format!("  {} or Esc close", bindings.label("help")),
         )
-    } else if let Some(name) = rename {
+    } else if let Some(editor) = rename.or(search) {
+        let (badge, prefix, hint) = if rename.is_some() {
+            (
+                " RENAME SESSION ",
+                "  ".to_owned(),
+                "Enter save  Esc cancel  empty clears the name",
+            )
+        } else {
+            (
+                " SEARCH SESSIONS ",
+                format!("  {} ", bindings.label("search")),
+                "Enter keep  Esc cancel  Backspace edit",
+            )
+        };
+        let columns = usize::from(layout.agent.left + layout.agent.width)
+            .saturating_sub(badge.width() + prefix.width() + 1);
+        let view = editor.view(columns);
+        let left = if view.hidden_before { "…" } else { "" };
+        let right = if view.hidden_after { "…" } else { "" };
+        let under_cursor = view.cursor.map_or_else(String::new, |c| c.to_string());
         (
-            " RENAME SESSION ".to_owned(),
-            format!("  {name}█  ·  Enter save  Esc cancel  empty clears the name"),
-        )
-    } else if let Some(query) = search {
-        (
-            " SEARCH SESSIONS ".to_owned(),
+            badge.to_owned(),
             format!(
-                "  {} {query}█  ·  Enter keep  Esc cancel  Backspace edit",
-                bindings.label("search")
+                "{prefix}{left}{}█{under_cursor}{}{right}  ·  {hint}",
+                view.before, view.after
             ),
         )
     } else {
@@ -11045,18 +11084,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_rename_handles_split_arrows_and_multibyte_edits() {
+        let mut prompt = WorkspacePrompt::new("a界c".into());
+        for bytes in [b"\x1b".as_slice(), b"[D\x1bO", b"D\x1b[C"] {
+            assert_eq!(prompt.input(bytes), (WorkspacePromptInput::Editing, false));
+        }
+        assert_eq!(prompt.editor.view(10).cursor, Some('c'));
+        assert_eq!(
+            prompt.input(b"\x7f\xc3"),
+            (WorkspacePromptInput::Editing, true)
+        );
+        assert_eq!(
+            prompt.input(b"\xa9\r"),
+            (WorkspacePromptInput::Commit, true)
+        );
+        assert_eq!(prompt.editor.value(), "aéc");
+
+        let mut prompt = WorkspacePrompt::new("keep".into());
+        prompt.input(b"\x1b");
+        assert_eq!(prompt.input(&[]), (WorkspacePromptInput::Cancel, false));
+    }
+
+    #[test]
     fn workspace_search_handles_batched_editing_and_commit_input() {
         let mut search = WorkspaceSearch {
-            value: "old".into(),
+            prompt: WorkspacePrompt::new("old".into()),
             original_query: String::new(),
             original_selected_session_key: None,
         };
 
-        let (input, changed) = apply_prompt_input(&mut search.value, b"\x7f\x7f\x7fnew\r");
+        let (input, changed) = search.prompt.input(b"\x7f\x7f\x7fnew\r");
 
         assert_eq!(input, WorkspacePromptInput::Commit);
         assert!(changed);
-        assert_eq!(search.value, "new");
+        assert_eq!(search.prompt.editor.value(), "new");
     }
 
     #[test]
@@ -11551,7 +11612,7 @@ mod tests {
             &layout,
             WorkspaceRenderState {
                 focus: WorkspaceFocus::Sessions,
-                search: Some("latency"),
+                search: Some(&"latency".into()),
                 rename: None,
                 help: false,
             },
@@ -11618,7 +11679,7 @@ mod tests {
             &layout,
             WorkspaceRenderState {
                 focus: WorkspaceFocus::Sessions,
-                search: Some("keep"),
+                search: Some(&"keep".into()),
                 rename: None,
                 help: false,
             },

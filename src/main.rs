@@ -6,6 +6,7 @@ mod diagnostics;
 mod discovery;
 mod doctor;
 mod events;
+mod line_editor;
 mod model;
 mod providers;
 mod prune;
@@ -678,13 +679,7 @@ fn handle_text_dialog_key(app: &mut App, key: KeyCode) {
                 app.banner = Some(error);
             }
         }
-        KeyCode::Backspace => {
-            app.pop_text_dialog_character();
-        }
-        KeyCode::Char(character) => {
-            app.push_text_dialog_character(character);
-        }
-        _ => {}
+        _ => app.edit_text_dialog(key),
     }
 }
 
@@ -1513,14 +1508,19 @@ fn draw_text_dialog(frame: &mut Frame, app: &App, dialog: &app::TextDialog) {
         ),
         TextDialogKind::Alias => (" SESSION ALIAS ", "empty value clears the user alias"),
     };
-    let value = if dialog.value.is_empty() {
-        Span::styled(placeholder, Style::default().fg(Color::DarkGray))
+    let value = if dialog.editor.value().is_empty() {
+        Line::from(vec![
+            Span::styled(" ", Style::default().bg(Color::Cyan)),
+            Span::styled(placeholder, Style::default().fg(Color::DarkGray)),
+        ])
     } else {
-        Span::styled(&dialog.value, Style::default().fg(Color::White))
+        Line::from(workspace_editor_spans(
+            dialog.editor.view(area.width.saturating_sub(4) as usize),
+        ))
     };
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(value),
+            value,
             Line::from(match dialog.kind {
                 TextDialogKind::Search => format!(
                     "{} matches · live filter · Enter keep · Esc cancel",
@@ -2134,6 +2134,25 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_session_edits_at_the_cursor() {
+        let mut app = App::test_fixture();
+        let key = app.selected_session().unwrap().key.clone();
+        app.set_session_alias(&key, Some("a界c")).unwrap();
+        app.open_alias_dialog();
+        for key in [
+            KeyCode::Left,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Backspace,
+            KeyCode::Char('b'),
+            KeyCode::Enter,
+        ] {
+            handle_text_dialog_key(&mut app, key);
+        }
+        assert_eq!(app.session_alias(&key), Some("abc"));
+    }
+
+    #[test]
     fn workspace_editor_inserts_and_deletes_at_the_cursor() {
         let mut app = App::test_fixture();
         app.open_new_dialog();
@@ -2470,7 +2489,7 @@ mod tests {
         for key in ['g', 'g', 'G', ' '] {
             press(&mut app, KeyCode::Char(key));
         }
-        assert_eq!(app.text_dialog.as_ref().unwrap().value, "ggG ");
+        assert_eq!(app.text_dialog.as_ref().unwrap().editor.value(), "ggG ");
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.selected, 2);
 

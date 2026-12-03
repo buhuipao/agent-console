@@ -382,7 +382,7 @@ mod tests {
         {
             let mut app = state.app.lock().unwrap();
             app.open_search_dialog();
-            app.text_dialog.as_mut().unwrap().value = "other".into();
+            app.text_dialog.as_mut().unwrap().editor = "other".into();
             app.commit_text_dialog().unwrap();
         }
         assert_eq!(

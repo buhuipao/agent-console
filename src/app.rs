@@ -76,7 +76,7 @@ pub enum TextDialogKind {
 #[derive(Clone, Debug)]
 pub struct TextDialog {
     pub kind: TextDialogKind,
-    pub value: String,
+    pub editor: crate::line_editor::LineEditor,
     original_value: String,
     original_selected: usize,
 }
@@ -580,7 +580,7 @@ impl App {
             kind: TextDialogKind::Search,
             original_value: value.clone(),
             original_selected: self.selected,
-            value,
+            editor: value.into(),
         });
     }
 
@@ -598,22 +598,16 @@ impl App {
             kind: TextDialogKind::Alias,
             original_value: value.clone(),
             original_selected: self.selected,
-            value,
+            editor: value.into(),
         });
     }
 
-    pub fn push_text_dialog_character(&mut self, character: char) {
-        if let Some(dialog) = &mut self.text_dialog {
-            dialog.value.push(character);
+    pub fn edit_text_dialog(&mut self, key: crossterm::event::KeyCode) {
+        if let Some(dialog) = &mut self.text_dialog
+            && dialog.editor.edit(key)
+        {
+            self.preview_search_dialog();
         }
-        self.preview_search_dialog();
-    }
-
-    pub fn pop_text_dialog_character(&mut self) {
-        if let Some(dialog) = &mut self.text_dialog {
-            dialog.value.pop();
-        }
-        self.preview_search_dialog();
     }
 
     fn preview_search_dialog(&mut self) {
@@ -624,7 +618,7 @@ impl App {
         else {
             return;
         };
-        self.runtime.filter.query = dialog.value.trim().to_lowercase();
+        self.runtime.filter.query = dialog.editor.value().trim().to_lowercase();
         self.normalize_selection();
     }
 
@@ -635,7 +629,7 @@ impl App {
             .ok_or_else(|| "no text dialog".to_owned())?;
         match dialog.kind {
             TextDialogKind::Search => {
-                self.runtime.filter.query = dialog.value.trim().to_lowercase();
+                self.runtime.filter.query = dialog.editor.value().trim().to_lowercase();
                 self.normalize_selection();
                 self.banner = Some(self.filter_summary());
             }
@@ -644,7 +638,7 @@ impl App {
                     .selected_session()
                     .map(|session| session.key.clone())
                     .ok_or_else(|| "no selected session".to_owned())?;
-                let value = dialog.value.trim();
+                let value = dialog.editor.value().trim();
                 self.runtime
                     .store
                     .set_alias(&key, (!value.is_empty()).then(|| value.to_owned()));
@@ -3059,7 +3053,7 @@ mod tests {
         app.selected = 1;
 
         app.open_alias_dialog();
-        app.text_dialog.as_mut().unwrap().value = "urgent release".into();
+        app.text_dialog.as_mut().unwrap().editor = "urgent release".into();
         app.commit_text_dialog().unwrap();
         let updated = app.sessions[1].clone();
         app.runtime.store.update(&updated);
@@ -3125,7 +3119,7 @@ mod tests {
         app.sessions.push(claude);
 
         app.open_search_dialog();
-        app.text_dialog.as_mut().unwrap().value = "latency".into();
+        app.text_dialog.as_mut().unwrap().editor = "latency".into();
         app.commit_text_dialog().unwrap();
         assert_eq!(app.session_display_order(), vec![1]);
         assert_eq!(app.selected, 1);
@@ -3139,7 +3133,7 @@ mod tests {
             "deepmap/airflow",
         ] {
             app.open_search_dialog();
-            app.text_dialog.as_mut().unwrap().value = query.into();
+            app.text_dialog.as_mut().unwrap().editor = query.into();
             app.commit_text_dialog().unwrap();
             assert_eq!(app.session_display_order(), vec![1]);
         }
@@ -3373,7 +3367,7 @@ mod tests {
 
         app.open_alias_dialog();
         assert_eq!(
-            app.text_dialog.as_ref().map(|dialog| dialog.value.as_str()),
+            app.text_dialog.as_ref().map(|dialog| dialog.editor.value()),
             Some("Open-source the lantunnel repo")
         );
 
@@ -3383,7 +3377,7 @@ mod tests {
             .unwrap();
         app.open_alias_dialog();
         assert_eq!(
-            app.text_dialog.as_ref().map(|dialog| dialog.value.as_str()),
+            app.text_dialog.as_ref().map(|dialog| dialog.editor.value()),
             Some("release blocker"),
             "a session that already has a name opens on that name, not on the derived title"
         );
