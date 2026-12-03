@@ -4,8 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-03
+
 ### Fixed
 
+- Use Left and Right to move the cursor while renaming a session in the terminal
+  dashboard or workspace. Long titles scroll to keep the cursor visible.
 - Hidden transcripts, such as claude-mem's observer sessions and Codex app
   imports, no longer take the place of an agent's real sessions. The console
   looked only at each agent's newest 60 transcript files, hidden ones included,
