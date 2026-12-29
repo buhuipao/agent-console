@@ -162,8 +162,11 @@ Install and offline support require HTTPS, or localhost on the host machine.
 Plain HTTP at a LAN IP does not provide the offline app shell on a phone.
 
 The browser gets the same session list, and can create, attach to, archive and
-terminate sessions. Each session has three views. **Conversation** reads the
-transcript and sends prompts. **Shell** is a login shell in the session's working
+terminate sessions. Opening **Conversation** reads the transcript and checks
+for prompts without starting an agent. Send a message or open **Agent TUI** to
+continue in the same terminal, even while the dashboard is open. If another
+console holds the keyboard, select **Take over** to send your message.
+**Shell** is a login shell in the session's working
 directory -- several per session, switchable, and the same daemon terminals the
 dashboard's shell panes use, so a shell opened in either place shows up in the
 other. **Agent TUI** streams the agent's own PTY, so its terminal UI renders as
@@ -215,11 +218,11 @@ with room to spare leaves the rest of its panel empty and says what size it is
 showing, rather than re-wrapping the output you are reading. Closing the small
 window gives the size back.
 
-The PTY daemon holds every running agent's terminal, so upgrading the binary does
-not restart it -- and one left over from an older build answers without the rows
-above the screen, which is a browser terminal that opens with no history to scroll
-back through. `agent-console doctor` reports it. Restarting it is the cure and it
-ends every agent terminal it is holding, so it is left to you.
+Upgrading the binary leaves running terminals in the PTY daemon. Reopen the
+dashboard or restart the standalone web server to use the new client.
+`agent-console doctor` reports older daemons. Before protocol 4, the daemon
+cannot safely move a Codex session onto an occupied terminal ID. Restarting
+the daemon ends every session it holds, so wait until all work has finished.
 
 ## Provider commands
 

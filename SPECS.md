@@ -271,11 +271,14 @@ process for a thread with a transcript writes the thread it is on now to
 `events/codex-<console id>.link`: its first thread, or the one `/new`, `/clear`,
 or `/resume` moved it to. An ephemeral fork such as `/side` reports a null
 transcript and writes nothing. Spawned subagents report `SubagentStart` instead.
-When discovery finds the linked thread's transcript, the session moves to the
-thread's key and the link file is removed. Its terminals move with it unless
-that key already has an agent or shell of its own. A row that discovery listed
-for that transcript one refresh before the link arrived is replaced. The link is
-the only way a new Codex session is matched to its thread. A spawned agent never
+When discovery finds the linked transcript, the console moves the terminal,
+its shells and the input lease to the thread ID before it publishes the change.
+A browser can use that ID while the terminal dashboard is still open. An exited
+agent at the destination can be replaced. A live one keeps its terminal and
+the link stays available for another attempt. The console removes the link
+after the move succeeds. Protocol 4 moves the agent, shells and lease in one
+request. With an older daemon the console checks that the destination is empty
+before moving the agent and shells separately. A spawned agent never
 inherits `AGENT_CONSOLE_NEW_SESSION_ID` from the console's own environment.
 
 This depends on three Codex rules:
@@ -290,9 +293,10 @@ This depends on three Codex rules:
   Codex, or before the hooks are trusted, a new Codex session stays listed
   twice: under its console id and under its transcript.
 
-A link that nothing reads stays in the events directory. That happens when the
-console exits before the transcript appears, or when a later `SessionStart` of
-that process arrives after the match. Each one is a few bytes.
+If a dashboard closes before the move, the next request to run the thread
+checks the daemon for a live terminal with the matching hook link. It reuses
+that terminal when available. A link alone cannot identify a running process.
+Later hooks may leave unused links in the events directory.
 
 ### 7.2 Claude Code
 
@@ -1073,6 +1077,11 @@ to run the checks at all is `500`.
 
 ### 17.7 Session list
 
+After a Codex session gets its permanent ID, the session list includes its
+`previous_key` for this server process. An open browser follows the new ID
+without adding a history entry. Messages and terminal input already in flight
+under the old ID reach the same session.
+
 Sessions are grouped by exact working directory, workspaces ordered by their
 most recently active session and sessions within one by recency. The four status
 counts are computed over every session rather than the filtered subset:
@@ -1153,7 +1162,13 @@ terminal's parser would corrupt what the TUI and the socket render and make the
 read race them; an earlier revision did exactly that and produced a screen
 signal that flapped.
 
-A prompt is a bracketed paste and then, separately, a carriage return:
+Opening Conversation reads the transcript and checks for a blocking dialog.
+`GET /prompt-status` only reads a running terminal. For a known session without
+a running terminal it reports `accepts_input: false` and `prompt: null`.
+Sending a prompt or opening Agent TUI connects to the session's terminal and
+can start the agent if needed.
+
+A prompt is a bracketed paste followed by a separate carriage return.
 
 1. Wait up to 20 s, polling every 50 ms, for bracketed paste to be on with no
    dialog detected (section 13.1).
@@ -1187,7 +1202,8 @@ Failures map to status codes a frontend can act on without reading prose:
 
 ### 17.11 Input lease
 
-Writing to an agent a TUI holds is refused by the PTY daemon.
+The embedded server shares its dashboard's input lease. A separate web server
+needs permission to take over while another console holds the lease.
 `POST /api/sessions/{key}/lease` is the takeover, on its own.
 
 A denial is `200`, not an error: asking is legitimate and the answer — the

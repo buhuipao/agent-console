@@ -101,6 +101,7 @@ impl Target {
             Err(TryLockError::WouldBlock) => return Reached::Busy,
             Err(TryLockError::Poisoned(_)) => return Reached::Gone,
         };
+        let key = app.terminals.current_key(key);
         let terminal = match self {
             Self::Agent => app.terminals.agent(key),
             Self::Shell(id) => app.terminals.shell(key, id),

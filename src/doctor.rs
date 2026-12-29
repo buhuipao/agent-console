@@ -377,8 +377,8 @@ fn check_daemon_protocol(socket: &Path) -> ProviderStatus {
         Ok(Some(protocol)) if protocol < pty::DAEMON_PROTOCOL => {
             ProviderStatus::Unavailable(format!(
                 "{} is running an older build (protocol {protocol}, this one speaks {}); \
-                 restored terminal output may be missing history or clickable links until it \
-                 is restarted, which ends every agent terminal it currently holds",
+                 older daemons may lack scrollback, clickable links or safe Codex session \
+                 moves. Restarting the daemon ends all its running terminals",
                 socket.display(),
                 pty::DAEMON_PROTOCOL
             ))

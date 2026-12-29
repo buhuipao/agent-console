@@ -87,13 +87,7 @@ function applyRoute(route) {
   nodes.pane.hidden = false;
   nodes.doctorPane.hidden = true;
   nodes.overviewPane.hidden = true;
-  setActiveSession(route.key);
-  setOverviewActive(route.key);
-  nodes.tabChat.href = sessionHash(route.key);
-  // Always the bare Shell route: entering the tab re-lists, which is what picks up a shell
-  // another surface opened. The view then rewrites the hash with the shell it settled on.
-  nodes.tabShell.href = shellHash(route.key);
-  nodes.tabTerminal.href = agentHash(route.key);
+  setSessionLinks(route.key);
   nodes.tabChat.classList.toggle("active", route.name === "session");
   nodes.tabShell.classList.toggle("active", route.name === "shell");
   nodes.tabTerminal.classList.toggle("active", route.name === "agent");
@@ -116,6 +110,16 @@ function applyRoute(route) {
     openConversation(route.key);
   }
   updateSessionHeader(route.key);
+}
+
+function setSessionLinks(key) {
+  setActiveSession(key);
+  setOverviewActive(key);
+  nodes.tabChat.href = sessionHash(key);
+  // Always the bare Shell route: entering the tab re-lists, which is what picks up a shell
+  // another surface opened. The view then rewrites the hash with the shell it settled on.
+  nodes.tabShell.href = shellHash(key);
+  nodes.tabTerminal.href = agentHash(key);
 }
 
 function updateSessionHeader(key) {
@@ -479,8 +483,15 @@ async function init() {
 
   subscribe(() => {
     const route = currentRoute();
-    if (route.name === "dashboard") return;
-    updateSessionHeader(route.key);
+    if (!route.key) return;
+    const key = getSession(route.key)?.key ?? route.key;
+    if (key !== route.key) {
+      // Keep the open socket and composer when the first prompt assigns a thread ID.
+      const hash = window.location.hash.replace(sessionHash(route.key), sessionHash(key));
+      window.history.replaceState({}, "", hash);
+      setSessionLinks(key);
+    }
+    updateSessionHeader(key);
     if (route.name === "session") refreshChrome();
   });
 

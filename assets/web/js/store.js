@@ -132,7 +132,10 @@ function normalise(payload) {
     sessions: (workspace.sessions || []).map(normaliseSession),
   }));
   for (const workspace of workspaces) {
-    for (const session of workspace.sessions) byKey.set(session.key, session);
+    for (const session of workspace.sessions) {
+      byKey.set(session.key, session);
+      if (session.previous_key) byKey.set(session.previous_key, session);
+    }
   }
   const counts = payload?.counts || {};
   return {
@@ -153,6 +156,7 @@ function normalise(payload) {
 function normaliseSession(raw) {
   return {
     key: raw.key,
+    previous_key: raw.previous_key,
     title: raw.title || raw.name || raw.key,
     agent: raw.agent || "codex",
     status: raw.status || "idle",

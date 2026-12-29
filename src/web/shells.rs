@@ -84,6 +84,7 @@ impl From<ShellInfo> for ShellJson {
 }
 
 fn session_of(app: &App, key: &str) -> Result<Session, ShellError> {
+    let key = app.terminals.current_key(key);
     app.sessions
         .iter()
         .find(|session| session.key == key)
@@ -137,6 +138,7 @@ pub(crate) async fn delete_shell(
     Path((key, id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let mut app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(&key).to_owned();
     if app.terminals.close_shell(&key, &id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -166,7 +168,7 @@ pub(super) fn attach(
             .refresh_shells(&session, &state.current_exe, size)
             .map_err(ShellError::Terminal)?;
         app.terminals
-            .shell(key, id)
+            .shell(&session.key, id)
             .ok_or_else(|| ShellError::UnknownShell(id.to_owned()))?
     };
     // The App lock is released first: the resize is a round trip to the PTY daemon, and

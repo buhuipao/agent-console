@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening a conversation in the browser no longer starts a second Codex
+  process. Sending a message reuses the running terminal as soon as Codex
+  assigns the thread ID, even while the dashboard has the session open.
+- The workspace clears the previous exit notice when an agent restarts.
+
 ## [0.3.9] - 2026-12-03
 
 ### Fixed

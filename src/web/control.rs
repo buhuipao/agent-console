@@ -257,6 +257,35 @@ fn to_response(error: AgentError) -> (StatusCode, String) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn opening_a_conversation_never_starts_a_missing_terminal() {
+        let state = crate::web::tests::state_with(crate::web::AuthMode::Token("secret".into()));
+        {
+            let mut app = state.app.lock().unwrap();
+            app.terminals = pty::TerminalManager::new_local(Default::default());
+            app.sessions[0].managed_alive = true;
+            app.sessions[0].transcript_path = Some("rollout.jsonl".into());
+        }
+        let Json(status) = blocking_prompt(State(state.clone()), Path("codex:test".into()))
+            .await
+            .unwrap();
+        assert!(!status.accepts_input);
+        assert!(status.prompt.is_none());
+        assert!(
+            state
+                .app
+                .lock()
+                .unwrap()
+                .terminals
+                .agent("codex:test")
+                .is_none()
+        );
+        assert!(matches!(
+            blocking_prompt(State(state), Path("unknown".into())).await,
+            Err((StatusCode::NOT_FOUND, _))
+        ));
+    }
+
     #[test]
     fn the_paste_carries_the_prompt_but_never_an_enter() {
         let payload = prompt_payload("run the tests").unwrap();

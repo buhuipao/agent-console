@@ -20,6 +20,7 @@ use crate::pty::{ManagedTerminal, Scrollback};
 const NO_SCROLLBACK: usize = 0;
 
 /// What the agent has on screen right now.
+#[derive(Default)]
 pub(super) struct ScreenState {
     pub text: String,
     /// Whether the agent has enabled bracketed paste, i.e. whether it started its own input
@@ -56,6 +57,10 @@ impl ScreenTracker {
 
         // Only the visible screen matters here, so the rows above it are never asked for.
         let poll = terminal.poll_raw(self.offset, Scrollback::Omit)?;
+        if !poll.alive {
+            *self = Self::new(size);
+            return Ok(());
+        }
         // A checkpoint means our offset fell outside what the terminal still retains (a
         // respawn, or output we were too slow to collect). The checkpoint repaints the whole
         // screen from scratch, so anything the old parser held is stale.

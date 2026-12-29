@@ -140,11 +140,9 @@ pub(crate) async fn stage_capture(
 }
 
 fn session_cwd(state: &AppState, key: &str) -> Result<std::path::PathBuf, CaptureError> {
-    state
-        .app
-        .lock()
-        .unwrap()
-        .sessions
+    let app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(key);
+    app.sessions
         .iter()
         .find(|session| session.key == key)
         .map(|session| session.cwd.clone())
@@ -159,6 +157,7 @@ fn session_cwd(state: &AppState, key: &str) -> Result<std::path::PathBuf, Captur
 /// been running for hours.
 fn capture(state: &AppState, key: &str, id: &str) -> Result<String, CaptureError> {
     let mut app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(key);
     let session = app
         .sessions
         .iter()
@@ -172,7 +171,7 @@ fn capture(state: &AppState, key: &str, id: &str) -> Result<String, CaptureError
         .map_err(CaptureError::Terminal)?;
     let terminal = app
         .terminals
-        .shell(key, id)
+        .shell(&session.key, id)
         .ok_or_else(|| CaptureError::UnknownShell(id.to_owned()))?;
     let poll = terminal
         .poll_raw(0, pty::Scrollback::Omit)

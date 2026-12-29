@@ -64,7 +64,8 @@ const SCROLLBACK_LINES: usize = 2_000;
 /// that keeps it out of the alternate screen, which is a terminal with no history to scroll.
 ///
 /// 3 retains OSC 8 web links in screen checkpoints and scrollback rows.
-pub const DAEMON_PROTOCOL: u32 = 3;
+/// 4 moves a Codex agent, shells and lease together and refuses live collisions.
+pub const DAEMON_PROTOCOL: u32 = 4;
 const CAPTURE_BYTES: usize = 16 * 1024;
 const RAW_CAPTURE_BYTES: usize = 128 * 1024;
 const LEASE_STALE_AFTER: Duration = Duration::from_millis(500);
@@ -1686,23 +1687,45 @@ impl PtyDaemonState {
                 old_prefix,
                 new_prefix,
             } => {
-                let renames = self
-                    .terminals
-                    .keys()
-                    .filter_map(|id| {
-                        id.strip_prefix(&old_prefix)
-                            .map(|suffix| (id.clone(), format!("{new_prefix}{suffix}")))
-                    })
-                    .collect::<Vec<_>>();
+                let keys = old_prefix
+                    .strip_prefix("agent|")
+                    .zip(new_prefix.strip_prefix("agent|"));
+                if let Some((old, new)) = keys
+                    && let Some(owner) = self.leases.get(old)
+                    && self.conflicting_lease(new, owner).is_some()
+                {
+                    return (DaemonResponse::Error(LEASE_DENIED_MESSAGE.into()), false);
+                }
+                // Preflight every terminal before changing any ID or the input lease.
+                let mut renames = Vec::new();
+                if keys.is_some() && self.terminals.contains_key(&old_prefix) {
+                    renames.push((old_prefix.clone(), new_prefix.clone()));
+                }
+                let (from, to) = match keys {
+                    Some((old, new)) => (format!("shell|{old}|"), format!("shell|{new}|")),
+                    None => (old_prefix.clone(), new_prefix.clone()),
+                };
+                for id in self.terminals.keys() {
+                    if let Some(suffix) = id.strip_prefix(&from) {
+                        renames.push((id.clone(), format!("{to}{suffix}")));
+                    }
+                }
+                // An exited resume must not block the original terminal or take its lease.
+                if renames
+                    .iter()
+                    .any(|(_, new)| self.terminals.get(new).is_some_and(LocalTerminal::is_alive))
+                {
+                    return (
+                        DaemonResponse::Error("destination terminal is already running".into()),
+                        false,
+                    );
+                }
                 for (old, new) in renames {
-                    if !self.terminals.contains_key(&new)
-                        && let Some(terminal) = self.terminals.remove(&old)
-                    {
+                    if let Some(terminal) = self.terminals.remove(&old) {
                         self.terminals.insert(new, terminal);
                     }
                 }
-                if let Some(old_key) = old_prefix.strip_prefix("agent|")
-                    && let Some(new_key) = new_prefix.strip_prefix("agent|")
+                if let Some((old_key, new_key)) = keys
                     && let Some(lease) = self.leases.remove(old_key)
                 {
                     self.leases.insert(new_key.to_owned(), lease);
@@ -1717,16 +1740,7 @@ impl PtyDaemonState {
                 owner,
                 force,
             } => {
-                let denied = self.leases.get(&session_key).filter(|current| {
-                    current.instance_id != owner.instance_id
-                        && !force
-                        && process_is_alive(current.pid)
-                        && self
-                            .lease_seen
-                            .get(&session_key)
-                            .is_some_and(|seen| seen.elapsed() < LEASE_STALE_AFTER)
-                });
-                if let Some(current) = denied {
+                if !force && let Some(current) = self.conflicting_lease(&session_key, &owner) {
                     DaemonResponse::LeaseDenied {
                         owner: current.clone(),
                     }
@@ -1766,6 +1780,17 @@ impl PtyDaemonState {
             DaemonRequest::Shutdown => return (DaemonResponse::Ok, true),
         };
         (response, false)
+    }
+
+    fn conflicting_lease(&self, key: &str, owner: &LeaseOwner) -> Option<&LeaseOwner> {
+        self.leases.get(key).filter(|current| {
+            current.instance_id != owner.instance_id
+                && process_is_alive(current.pid)
+                && self
+                    .lease_seen
+                    .get(key)
+                    .is_some_and(|seen| seen.elapsed() < LEASE_STALE_AFTER)
+        })
     }
 
     fn owner_can_write(&self, session_key: &str, owner_id: &str) -> bool {
@@ -2849,6 +2874,10 @@ pub struct WorkspaceRenameUpdate {
 }
 
 impl WorkspaceSession {
+    pub fn rekey_lease(&mut self, key: &str) {
+        self.lease.session_key = key.to_owned();
+    }
+
     /// Applies whatever the last [`Self::wait`] polled.
     ///
     /// Takes this session's terminal lock and nothing else, so the `App` stays free for the
@@ -6760,6 +6789,8 @@ pub struct TerminalManager {
     /// workspace takes only the session lock. Nothing takes the `App` lock while holding a
     /// session's.
     terminals: HashMap<String, SessionHandle>,
+    // A browser may still be sending a message to the ID it opened before discovery.
+    renamed: HashMap<String, String>,
     use_daemon: bool,
     daemon_socket: Option<PathBuf>,
     lease_owner: LeaseOwner,
@@ -6770,6 +6801,7 @@ impl TerminalManager {
         Self {
             config,
             terminals: HashMap::new(),
+            renamed: HashMap::new(),
             use_daemon: cfg!(unix) && env::var("AGENT_CONSOLE_PTY_MODE").as_deref() != Ok("local"),
             daemon_socket: None,
             lease_owner: LeaseOwner::new(),
@@ -7003,6 +7035,77 @@ impl TerminalManager {
         Ok(())
     }
 
+    // A dashboard can close after the hook ran but before it moved the terminal.
+    fn recover_codex_agent(&self, socket: &Path, session: &Session) -> io::Result<bool> {
+        let events_dir = socket.with_file_name("events");
+        let DaemonResponse::List(ids) = daemon_request(
+            socket,
+            &DaemonRequest::List {
+                prefix: "agent|codex:".into(),
+            },
+        )?
+        else {
+            return Err(io::Error::other("cannot inspect Codex terminals"));
+        };
+        for id in ids {
+            let Some(temp) = id.strip_prefix("agent|codex:") else {
+                continue;
+            };
+            let link = events::link_file(&events_dir, AgentKind::Codex, temp);
+            if temp == session.provider_session_id
+                || events::linked_session(&link).as_deref() != Some(&session.provider_session_id)
+            {
+                continue;
+            }
+            match daemon_request(
+                socket,
+                &DaemonRequest::Poll {
+                    id: id.clone(),
+                    offset: u64::MAX,
+                    scrollback: false,
+                },
+            )? {
+                DaemonResponse::Poll { alive: false, .. } => continue,
+                DaemonResponse::Poll { alive: true, .. } => {}
+                _ => return Err(io::Error::other("cannot check the linked Codex terminal")),
+            }
+            let old = Session::stable_key(AgentKind::Codex, temp);
+            if self.terminals.contains_key(&old) {
+                return Err(io::Error::other(
+                    "Codex is still switching to its thread ID",
+                ));
+            }
+            // Do not move a terminal out from under another attached dashboard.
+            let owner = LeaseOwner::new();
+            if !matches!(
+                daemon_request(
+                    socket,
+                    &DaemonRequest::Acquire {
+                        session_key: old.clone(),
+                        owner: owner.clone(),
+                        force: false,
+                    }
+                )?,
+                DaemonResponse::LeaseGranted
+            ) {
+                return Err(io::Error::other(
+                    "another dashboard is still moving this Codex terminal",
+                ));
+            }
+            let mut lease = WorkspaceLease {
+                socket: Some(socket.to_owned()),
+                session_key: old.clone(),
+                owner_id: owner.instance_id,
+                held: true,
+            };
+            rekey_daemon_session(socket, &old, &session.key)?;
+            lease.session_key.clone_from(&session.key);
+            let _ = fs::remove_file(link);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn ensure_agent(
         &mut self,
         session: &Session,
@@ -7021,7 +7124,19 @@ impl TerminalManager {
             .is_none_or(|value| !value.is_alive());
         if needs_spawn {
             let spec = agent_command(&self.config, session, current_exe, new_session);
-            terminals.agent = Some(Arc::new(if let Some(socket) = daemon_socket {
+            let agent = if let Some(socket) = daemon_socket {
+                if session.agent == AgentKind::Codex
+                    && !new_session
+                    && self.recover_codex_agent(&socket, session)?
+                {
+                    adopt_daemon_shells(
+                        terminals,
+                        &socket,
+                        &session.key,
+                        &self.lease_owner.instance_id,
+                        size,
+                    )?;
+                }
                 ManagedTerminal::ensure_remote(
                     socket,
                     agent_id,
@@ -7031,7 +7146,11 @@ impl TerminalManager {
                 )?
             } else {
                 ManagedTerminal::spawn(&spec, size)?
-            }));
+            };
+            if terminals.agent.is_some() {
+                terminals.notice = None;
+            }
+            terminals.agent = Some(Arc::new(agent));
         }
         Ok(Arc::clone(terminals.agent.as_ref().unwrap()))
     }
@@ -7171,47 +7290,88 @@ impl TerminalManager {
         self.terminals.clear();
     }
 
-    pub fn rekey(&mut self, old_key: &str, new_key: String) {
-        // A new Codex session's transcript can be listed, and viewed, one refresh before it
-        // is linked to the session; that view holds no terminal of its own to keep.
-        let target_holds_terminals = self.terminals.get(&new_key).is_some_and(|terminals| {
-            let terminals = terminals.lock().unwrap();
-            terminals.agent.is_some() || !terminals.shells.is_empty()
-        });
-        if old_key == new_key || target_holds_terminals {
-            return;
+    pub fn current_key<'a>(&'a self, key: &'a str) -> &'a str {
+        self.renamed.get(key).map_or(key, String::as_str)
+    }
+
+    pub fn previous_key(&self, key: &str) -> Option<&str> {
+        self.renamed
+            .iter()
+            .find_map(|(old, new)| (new == key).then_some(old.as_str()))
+    }
+
+    pub fn rekey(&mut self, old_key: &str, new_key: &str) -> io::Result<()> {
+        if old_key == new_key {
+            return Ok(());
         }
-        if let Some(terminals) = self.terminals.remove(old_key) {
-            if let Some(socket) = &self.daemon_socket {
-                let old_agent = format!("agent|{old_key}");
-                let new_agent = format!("agent|{new_key}");
-                let old_shell = format!("shell|{old_key}|");
-                let new_shell = format!("shell|{new_key}|");
-                let _ = daemon_request(
-                    socket,
-                    &DaemonRequest::Rekey {
-                        old_prefix: old_agent.clone(),
-                        new_prefix: new_agent.clone(),
-                    },
-                );
-                let _ = daemon_request(
-                    socket,
-                    &DaemonRequest::Rekey {
-                        old_prefix: old_shell.clone(),
-                        new_prefix: new_shell.clone(),
-                    },
-                );
-                let terminals = terminals.lock().unwrap();
-                if let Some(agent) = &terminals.agent {
-                    agent.rekey_prefix(&old_agent, &new_agent);
-                }
-                for shell in &terminals.shells {
-                    shell.terminal.rekey_prefix(&old_shell, &new_shell);
-                }
+        let Some(handle) = self.terminals.get(old_key) else {
+            return Ok(());
+        };
+        if self.agent_alive(new_key) {
+            return Err(io::Error::other("destination agent is already running"));
+        }
+        let mut terminals = handle.lock().unwrap();
+        if let Some(socket) = &self.daemon_socket {
+            rekey_daemon_session(socket, old_key, new_key)?;
+            if let Some(agent) = &terminals.agent {
+                agent.rekey_prefix(&format!("agent|{old_key}"), &format!("agent|{new_key}"));
             }
-            self.terminals.insert(new_key, terminals);
+            for shell in &terminals.shells {
+                shell
+                    .terminal
+                    .rekey_prefix(&format!("shell|{old_key}|"), &format!("shell|{new_key}|"));
+            }
+        }
+        if let Some(target) = self.terminals.get(new_key) {
+            terminals.shells.append(&mut target.lock().unwrap().shells);
+        }
+        drop(terminals);
+        let handle = self.terminals.remove(old_key).unwrap();
+        self.terminals.insert(new_key.to_owned(), handle);
+        self.renamed.insert(old_key.to_owned(), new_key.to_owned());
+        Ok(())
+    }
+}
+
+fn rekey_daemon_session(socket: &Path, old: &str, new: &str) -> io::Result<()> {
+    let legacy = daemon_protocol(socket)?.is_some_and(|version| version < 4);
+    if legacy {
+        // Older daemons skip occupied IDs but still transfer the lease.
+        let DaemonResponse::List(ids) = daemon_request(
+            socket,
+            &DaemonRequest::List {
+                prefix: String::new(),
+            },
+        )?
+        else {
+            return Err(io::Error::other("cannot check the destination terminal"));
+        };
+        if ids
+            .iter()
+            .any(|id| terminal_session_key(id).as_deref() == Some(new))
+        {
+            return Err(io::Error::other(
+                "the older daemon cannot merge occupied sessions",
+            ));
         }
     }
+    response_ok(daemon_request(
+        socket,
+        &DaemonRequest::Rekey {
+            old_prefix: format!("agent|{old}"),
+            new_prefix: format!("agent|{new}"),
+        },
+    )?)?;
+    if legacy {
+        response_ok(daemon_request(
+            socket,
+            &DaemonRequest::Rekey {
+                old_prefix: format!("shell|{old}|"),
+                new_prefix: format!("shell|{new}|"),
+            },
+        )?)?;
+    }
+    Ok(())
 }
 
 pub fn agent_command(
@@ -8756,6 +8916,45 @@ mod tests {
             output.exit_description.as_deref(),
             Some("daemon disconnected")
         );
+    }
+
+    #[test]
+    fn codex_rekey_keeps_the_live_agent_and_lease_when_a_resume_has_exited() {
+        let root = tempdir().unwrap();
+        let mut state = PtyDaemonState::default();
+        let agent =
+            || LocalTerminal::spawn(&CommandSpec::new("/bin/cat", root.path()), (80, 24)).unwrap();
+        let old = "agent|codex:pending";
+        let new = "agent|codex:thread";
+        state.terminals.insert(old.into(), agent());
+        state.terminals.insert(new.into(), agent());
+        state
+            .terminals
+            .insert("shell|codex:pending|one".into(), agent());
+        let owner = LeaseOwner::new();
+        state.handle(DaemonRequest::Acquire {
+            session_key: "codex:pending".into(),
+            owner: owner.clone(),
+            force: false,
+        });
+        let rekey = || DaemonRequest::Rekey {
+            old_prefix: old.into(),
+            new_prefix: new.into(),
+        };
+        assert!(matches!(state.handle(rekey()).0, DaemonResponse::Error(_)));
+        assert_eq!(state.leases["codex:pending"], owner);
+        assert!(state.terminals.contains_key("shell|codex:pending|one"));
+
+        state.terminals[new].terminate();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.terminals[new].is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(state.handle(rekey()).0, DaemonResponse::Ok));
+        assert_eq!(state.leases["codex:thread"], owner);
+        assert!(state.terminals[new].is_alive());
+        assert!(state.terminals.contains_key("shell|codex:thread|one"));
+        assert!(!state.terminals.contains_key(old));
     }
 
     #[test]

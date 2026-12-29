@@ -41,6 +41,7 @@ pub(crate) async fn set_alias(
     Json(body): Json<AliasRequest>,
 ) -> Result<Json<SessionJson>, (StatusCode, String)> {
     let mut app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(&key).to_owned();
     app.set_session_alias(&key, body.alias.as_deref())
         .map_err(|error| (status_for(&error), format!("{error}\n")))?;
     let session = app
@@ -64,6 +65,7 @@ pub(crate) async fn retry_summary(
     Path(key): Path<String>,
 ) -> Result<Json<RetryJson>, (StatusCode, String)> {
     let mut app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(&key).to_owned();
     app.retry_summary(&key)
         .map_err(|error| (status_for(&error), format!("{error}\n")))?;
     Ok(Json(RetryJson { queued: true }))
@@ -123,6 +125,7 @@ pub(crate) async fn acquire_lease(
 ) -> Result<Json<LeaseJson>, (StatusCode, String)> {
     let force = body.map(|Json(body)| body.force).unwrap_or_default();
     let mut app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(&key).to_owned();
     if !app.sessions.iter().any(|session| session.key == key) {
         return Err((
             StatusCode::NOT_FOUND,

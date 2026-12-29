@@ -272,7 +272,6 @@ pub struct WorkspaceDrive {
     /// The agent keys that were alive when the current attach opened, which is what lets a
     /// tick tell a rekeyed session from a new one.
     alive: HashSet<String>,
-    pending_rekeys: Vec<(String, String)>,
     attached: Option<WorkspaceSession>,
 }
 
@@ -301,32 +300,6 @@ impl WorkspaceDrive {
             None => Ok(()),
         }
     }
-}
-
-/// What a workspace frame calls to refresh its session list, preview and notifications.
-///
-/// Discovery can rename a session under an open workspace; the rename is recorded here and
-/// applied once the attach closes, because the attach itself is addressed by the old key.
-fn observe_workspace(
-    runtime: &mut RuntimeState,
-    alive: &mut HashSet<String>,
-    pending_rekeys: &mut Vec<(String, String)>,
-    search_update: Option<WorkspaceSearchUpdate>,
-    rename: Option<WorkspaceRenameUpdate>,
-) -> WorkspaceChrome {
-    if let Some(search_update) = search_update {
-        runtime.apply_workspace_search(search_update);
-    }
-    if let Some(rename) = rename {
-        runtime.apply_workspace_rename(rename);
-    }
-    for (old_key, new_key) in runtime.tick(alive) {
-        if alive.remove(&old_key) {
-            alive.insert(new_key.clone());
-        }
-        pending_rekeys.push((old_key, new_key));
-    }
-    runtime.workspace_chrome()
 }
 
 pub struct App {
@@ -873,7 +846,6 @@ impl App {
             force_takeover,
             touched_agents,
             alive: HashSet::new(),
-            pending_rekeys: Vec::new(),
             attached: None,
         };
         self.attach_workspace(&mut drive)?;
@@ -1047,7 +1019,6 @@ impl App {
     /// Opens the next attach of an already-running workspace.
     fn attach_workspace(&mut self, drive: &mut WorkspaceDrive) -> io::Result<()> {
         drive.alive = self.terminals.alive_keys().into_iter().collect();
-        drive.pending_rekeys.clear();
         let chrome = self.workspace_frame_chrome(drive, None, None);
         drive.attached = Some(self.terminals.begin_workspace(
             &drive.session,
@@ -1071,32 +1042,42 @@ impl App {
         search: Option<WorkspaceSearchUpdate>,
         rename: Option<WorkspaceRenameUpdate>,
     ) -> WorkspaceChrome {
-        let chrome = observe_workspace(
-            &mut self.runtime,
-            &mut drive.alive,
-            &mut drive.pending_rekeys,
-            search,
-            rename,
-        );
-        // A new session gets its transcript after this workspace opens.
-        if drive.session.transcript_path.is_none() {
-            let key = drive
-                .pending_rekeys
-                .iter()
-                .fold(
-                    &drive.session.key,
-                    |key, (old, new)| {
-                        if key == old { new } else { key }
-                    },
-                );
-            if let Some(current) = self.runtime.sessions.iter().find(|s| &s.key == key) {
-                drive
-                    .session
-                    .transcript_path
-                    .clone_from(&current.transcript_path);
+        if let Some(search) = search {
+            self.runtime.apply_workspace_search(search);
+        }
+        if let Some(rename) = rename {
+            self.runtime.apply_workspace_rename(rename);
+        }
+        for (old, new) in self.runtime.tick(&drive.alive, &mut self.terminals) {
+            if drive.alive.remove(&old) {
+                drive.alive.insert(new.clone());
+            }
+            if drive.touched_agents.remove(&old) {
+                drive.touched_agents.insert(new.clone());
+            }
+            if drive.session.key == old
+                && let Some(session) = self.runtime.sessions.iter().find(|s| s.key == new)
+            {
+                drive.session.clone_from(session);
+                if let Some(attached) = &mut drive.attached {
+                    attached.rekey_lease(&new);
+                }
             }
         }
-        chrome
+        // Providers that keep the original key may also publish their transcript later.
+        if drive.session.transcript_path.is_none()
+            && let Some(current) = self
+                .runtime
+                .sessions
+                .iter()
+                .find(|s| s.key == drive.session.key)
+        {
+            drive
+                .session
+                .transcript_path
+                .clone_from(&current.transcript_path);
+        }
+        self.runtime.workspace_chrome()
     }
 
     /// Applies a workspace exit: closes the current attach, moves to whatever the exit asked
@@ -1107,7 +1088,7 @@ impl App {
         exit: WorkspaceExit,
         current_exe: &Path,
     ) -> io::Result<bool> {
-        self.close_attach(drive)?;
+        Self::close_attach(drive)?;
         if self.advance_workspace(drive, exit, current_exe)? {
             self.finish_workspace(&drive.touched_agents)?;
             return Ok(true);
@@ -1116,27 +1097,17 @@ impl App {
         Ok(false)
     }
 
-    /// Ends the current attach: restores the terminal, drops the input lease, and applies the
-    /// session rekeys discovery reported while it was up.
-    ///
-    /// Rekeying waits until here rather than happening as it is discovered because the open
-    /// attach is looked up by session key every frame; moving that key out from under it
-    /// mid-attach would lose the terminal.
-    fn close_attach(&mut self, drive: &mut WorkspaceDrive) -> io::Result<()> {
-        let finished = drive
+    fn close_attach(drive: &mut WorkspaceDrive) -> io::Result<()> {
+        drive
             .attached
             .take()
-            .map_or(Ok(()), WorkspaceSession::finish);
-        for (old_key, new_key) in std::mem::take(&mut drive.pending_rekeys) {
-            self.terminals.rekey(&old_key, new_key);
-        }
-        finished
+            .map_or(Ok(()), WorkspaceSession::finish)
     }
 
     /// Tears down a workspace whose step reported an error, so neither the terminal nor the
     /// input lease is left in workspace mode. The caller reports the original error.
     pub fn abandon_workspace(&mut self, mut drive: WorkspaceDrive) -> io::Result<()> {
-        self.close_attach(&mut drive)
+        Self::close_attach(&mut drive)
     }
 
     fn prepare_selected_agent(&mut self, current_exe: &Path) -> io::Result<Session> {
@@ -1289,9 +1260,7 @@ impl App {
             .alive_keys()
             .into_iter()
             .collect::<HashSet<_>>();
-        for (old_key, new_key) in self.runtime.tick(&alive) {
-            self.terminals.rekey(&old_key, new_key);
-        }
+        self.runtime.tick(&alive, &mut self.terminals);
     }
 
     pub fn refresh_now(&mut self) {
@@ -1300,9 +1269,7 @@ impl App {
             .alive_keys()
             .into_iter()
             .collect::<HashSet<_>>();
-        for (old_key, new_key) in self.runtime.poll_discovery(&alive) {
-            self.terminals.rekey(&old_key, new_key);
-        }
+        self.runtime.poll_discovery(&alive, &mut self.terminals);
         self.runtime.request_discovery();
     }
 
@@ -1322,10 +1289,14 @@ impl App {
 }
 
 impl RuntimeState {
-    fn tick(&mut self, alive: &HashSet<String>) -> Vec<(String, String)> {
+    fn tick(
+        &mut self,
+        alive: &HashSet<String>,
+        terminals: &mut TerminalManager,
+    ) -> Vec<(String, String)> {
         self.tick_count = self.tick_count.wrapping_add(1);
         self.collect_summary_results();
-        let rekeys = self.poll_discovery(alive);
+        let rekeys = self.poll_discovery(alive, terminals);
         if !self.discovery_worker.stopped && self.last_discovery.elapsed() >= DISCOVERY_INTERVAL {
             self.request_discovery();
         }
@@ -1345,9 +1316,13 @@ impl RuntimeState {
         }
     }
 
-    fn poll_discovery(&mut self, alive: &HashSet<String>) -> Vec<(String, String)> {
+    fn poll_discovery(
+        &mut self,
+        alive: &HashSet<String>,
+        terminals: &mut TerminalManager,
+    ) -> Vec<(String, String)> {
         match self.discovery_worker.poll() {
-            Ok(Some(discovered)) => self.apply_discovered(discovered, alive),
+            Ok(Some(discovered)) => self.apply_discovered(discovered, alive, terminals),
             Ok(None) => Vec::new(),
             Err(error) => {
                 self.report_discovery_failure(error);
@@ -1364,16 +1339,21 @@ impl RuntimeState {
     }
 
     #[cfg(test)]
-    fn refresh_now(&mut self, alive: &HashSet<String>) -> Vec<(String, String)> {
+    fn refresh_now(
+        &mut self,
+        alive: &HashSet<String>,
+        terminals: &mut TerminalManager,
+    ) -> Vec<(String, String)> {
         let mut cache = DiscoveryCache::default();
         let discovered = discovery::discover_cached(&self.discovery_paths, &mut cache);
-        self.apply_discovered(discovered, alive)
+        self.apply_discovered(discovered, alive, terminals)
     }
 
     fn apply_discovered(
         &mut self,
         mut discovered: Vec<Session>,
         alive: &HashSet<String>,
+        terminals: &mut TerminalManager,
     ) -> Vec<(String, String)> {
         let selected_group = self
             .sessions
@@ -1417,6 +1397,11 @@ impl RuntimeState {
             };
             let new_key = Session::stable_key(provisional.agent, &provider_session_id);
             if !discovered.iter().any(|session| session.key == new_key) {
+                continue;
+            }
+            // Move the terminal before publishing its new key to the dashboard and web UI.
+            if let Err(error) = terminals.rekey(&provisional_key, &new_key) {
+                self.banner = Some(format!("Cannot move the Codex terminal: {error}"));
                 continue;
             }
             // The transcript can be listed one refresh before its hook writes the link.
@@ -2505,7 +2490,7 @@ mod tests {
         app.runtime.last_discovery = Instant::now() - DISCOVERY_INTERVAL;
 
         let started_at = Instant::now();
-        app.runtime.tick(&HashSet::new());
+        app.tick();
         assert!(
             started_at.elapsed() < Duration::from_millis(500),
             "the UI tick must only enqueue discovery"
@@ -2514,7 +2499,7 @@ mod tests {
 
         for _ in 0..3 {
             let started_at = Instant::now();
-            app.runtime.tick(&HashSet::new());
+            app.tick();
             assert!(
                 started_at.elapsed() < Duration::from_millis(500),
                 "an in-flight scan must not block or accept a duplicate"
@@ -2526,7 +2511,7 @@ mod tests {
         finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         while app.runtime.discovery_worker.in_flight && Instant::now() < deadline {
-            app.runtime.tick(&HashSet::new());
+            app.tick();
             thread::yield_now();
         }
         assert!(!app.runtime.discovery_worker.in_flight);
@@ -2538,7 +2523,7 @@ mod tests {
         let mut app = App::test_fixture();
         app.runtime.discovery_worker = DiscoveryWorker::disconnected();
 
-        app.runtime.tick(&HashSet::new());
+        app.tick();
 
         assert!(app.runtime.discovery_worker.stopped);
         assert!(
@@ -2698,7 +2683,7 @@ mod tests {
         .unwrap();
         app.runtime.last_event_refresh = Instant::now() - EVENT_REFRESH_INTERVAL;
 
-        app.runtime.tick(&HashSet::new());
+        app.tick();
 
         assert_eq!(app.sessions[0].status, SessionStatus::Waiting);
         assert!(
@@ -2922,7 +2907,8 @@ mod tests {
         }
         discovered.remove(0);
         discovered[0].transcript_modified_at = unix_timestamp() + 10;
-        app.runtime.apply_discovered(discovered, &HashSet::new());
+        app.runtime
+            .apply_discovered(discovered, &HashSet::new(), &mut app.terminals);
         assert_eq!(app.sessions[app.selected].cwd, Path::new("/tmp/alpha"));
         assert!(app.selected_group_collapsed());
         app.toggle_selected_group();
@@ -3007,7 +2993,8 @@ mod tests {
         }
         let mut discovered = app.sessions.clone();
         discovered.remove(1);
-        app.runtime.apply_discovered(discovered, &HashSet::new());
+        app.runtime
+            .apply_discovered(discovered, &HashSet::new(), &mut app.terminals);
         assert_eq!(app.sessions[app.selected].key, "codex:archived-last");
         assert!(app.selected_group_collapsed());
 
@@ -3319,7 +3306,19 @@ mod tests {
         .unwrap();
 
         let mut app = App::test_fixture();
-        app.runtime.sessions = vec![fixture_session("codex:provisional-id")];
+        let provisional = fixture_session("codex:provisional-id");
+        let config = AgentConsoleConfig::parse(
+            r#"[providers]
+codex = ["/bin/sh", "-c", "exec cat"]"#,
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        app.terminals = TerminalManager::new_local(config);
+        let original = app
+            .terminals
+            .ensure_agent(&provisional, Path::new("test"), true, (80, 24))
+            .unwrap();
+        app.runtime.sessions = vec![provisional];
         app.runtime.selected = 0;
         app.runtime.discovery_paths = DiscoveryPaths {
             codex_sessions,
@@ -3329,7 +3328,11 @@ mod tests {
         let not_alive = HashSet::new();
 
         // Discovery can list the transcript before the hook says whose it is.
-        assert!(app.runtime.refresh_now(&not_alive).is_empty());
+        assert!(
+            app.runtime
+                .refresh_now(&not_alive, &mut app.terminals)
+                .is_empty()
+        );
         assert_eq!(app.runtime.sessions.len(), 2);
 
         let events_dir = app.runtime.store.events_dir();
@@ -3340,7 +3343,7 @@ mod tests {
         });
         events::ingest_hook(AgentKind::Codex, &hook, &events_dir, Some("provisional-id")).unwrap();
 
-        let rekeys = app.runtime.refresh_now(&not_alive);
+        let rekeys = app.runtime.refresh_now(&not_alive, &mut app.terminals);
 
         assert_eq!(
             rekeys,
@@ -3348,6 +3351,21 @@ mod tests {
         );
         assert_eq!(app.runtime.sessions.len(), 1);
         assert_eq!(app.runtime.sessions[0].key, "codex:actual-id");
+        // The web UI can request the permanent key before the terminal user leaves the pane.
+        let reopened = app
+            .terminals
+            .ensure_agent(&app.runtime.sessions[0], Path::new("test"), false, (80, 24))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&original, &reopened));
+        assert!(app.terminals.agent("codex:provisional-id").is_none());
+        assert_eq!(
+            app.terminals.current_key("codex:provisional-id"),
+            "codex:actual-id"
+        );
+        assert_eq!(
+            app.terminals.previous_key("codex:actual-id"),
+            Some("codex:provisional-id")
+        );
         assert_eq!(
             app.session_title(&app.runtime.sessions[0]),
             "Implement signed releases",
@@ -3409,7 +3427,7 @@ mod tests {
             pi_sessions: PathBuf::new(),
         };
 
-        app.runtime.refresh_now(&HashSet::new());
+        app.runtime.refresh_now(&HashSet::new(), &mut app.terminals);
 
         assert_eq!(
             app.runtime.sessions[0].first_prompt.as_deref(),
@@ -3444,7 +3462,7 @@ mod tests {
             pi_sessions: PathBuf::new(),
         };
 
-        app.runtime.refresh_now(&HashSet::new());
+        app.runtime.refresh_now(&HashSet::new(), &mut app.terminals);
 
         assert_eq!(
             app.session_title(&app.runtime.sessions[0]),

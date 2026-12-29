@@ -80,6 +80,7 @@ fn session_transcript(
     key: &str,
 ) -> Result<(AgentKind, Option<std::path::PathBuf>), (StatusCode, String)> {
     let app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(key);
     app.sessions
         .iter()
         .find(|session| session.key == key)

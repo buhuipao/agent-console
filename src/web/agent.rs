@@ -130,9 +130,21 @@ pub(super) fn write(state: &AppState, key: &str, bytes: &[u8]) -> Result<(), Age
 ///
 /// Served from this layer's own parser (see `screen`), never from the terminal's shared one.
 pub(super) fn screen_state(state: &AppState, key: &str) -> Result<ScreenState, AgentError> {
-    with_agent(state, key, HEADLESS_SIZE, |terminal| {
-        state.screens.lock().unwrap().read(key, terminal)
-    })
+    // A browser polls this while reading a transcript, even if its session list is stale.
+    let app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(key);
+    if !app.sessions.iter().any(|session| session.key == key) {
+        return Err(AgentError::UnknownSession(key.to_owned()));
+    }
+    let Some(terminal) = app.terminals.agent(key) else {
+        return Ok(ScreenState::default());
+    };
+    state
+        .screens
+        .lock()
+        .unwrap()
+        .read(key, &terminal)
+        .map_err(classify)
 }
 
 /// Drops this layer's screen for a session whose terminals are going away.
@@ -157,6 +169,8 @@ const READY_POLL: Duration = Duration::from_millis(50);
 /// agent can take seconds, and holding the App-wide lock that long would stall the tick
 /// thread and every concurrent request. Each individual check is a few microseconds.
 pub(super) async fn await_input_ready(state: &AppState, key: &str) -> Result<(), AgentError> {
+    // Sending a prompt explicitly starts the agent. Screen reads must never start it.
+    with_agent(state, key, HEADLESS_SIZE, |_| Ok(()))?;
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
         let screen = screen_state(state, key)?;
@@ -182,6 +196,7 @@ fn with_agent<T>(
     action: impl FnOnce(&Arc<ManagedTerminal>) -> io::Result<T>,
 ) -> Result<T, AgentError> {
     let mut app = state.app.lock().unwrap();
+    let key = app.terminals.current_key(key);
     let session = app
         .sessions
         .iter()

@@ -49,6 +49,8 @@ pub(crate) struct WorkspaceJson {
 #[derive(Serialize)]
 pub(crate) struct SessionJson {
     pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_key: Option<String>,
     pub title: String,
     /// The user-set name, when there is one. `title` already falls back to the derived name,
     /// so this exists to tell the two apart: the rename dialog opens on the title either way,
@@ -81,6 +83,7 @@ impl SessionJson {
     pub(crate) fn from_app(app: &App, session: &Session) -> Self {
         Self {
             key: session.key.clone(),
+            previous_key: app.terminals.previous_key(&session.key).map(str::to_owned),
             title: app.session_title(session),
             alias: app.session_alias(&session.key).map(str::to_owned),
             agent: session.agent,

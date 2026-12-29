@@ -112,13 +112,8 @@ function nextDelay() {
 }
 
 /**
- * Reading the screen *starts* the agent when it is not already running, so a conversation
- * opened only to be read must not be polled. `managed_alive` is exactly "this session has a
- * pty right now", which is also the only state in which a dialog can exist.
- *
- * A send starts the agent too, and the session list can be a poll behind, so a send arms a
- * temporary override. It is spent as soon as the list agrees: left standing, an agent that
- * later exits would be restarted by nothing more than a tab someone forgot to close.
+ * The status check only reads an existing terminal. Skip idle transcripts to avoid polling
+ * an empty screen. A send can start the agent before the session list catches up.
  */
 function isPollable(key) {
   const session = getSession(key);
